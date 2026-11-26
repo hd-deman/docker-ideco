@@ -23,6 +23,14 @@ URL = "https://docs.ideco.ru/installers/v24/IdecoClient-install.sh"
 SHA = "d60ada8ee58d42c6591e8d6448e694274acdfec8082145278917b0c2b0b5c243"
 
 
+class StartupError(RuntimeError):
+    """A diagnostic containing only a fixed launcher message."""
+
+
+def stage(message):
+    print("IDECO: " + message, file=sys.stderr, flush=True)
+
+
 def public_call(args, **kwargs):
     return subprocess.check_output(args, stderr=subprocess.DEVNULL, timeout=25, **kwargs)
 
@@ -73,7 +81,7 @@ def wait_for(check, seconds, message):
         if result:
             return result
         time.sleep(0.5)
-    raise RuntimeError(message)
+    raise StartupError(message)
 
 
 def status():
@@ -121,7 +129,7 @@ def enter(win, data, x, y):
         raise ValueError("Invalid credential format.")
     click(win, x, y)
     if int(public_call(["xdotool", "getwindowfocus"])) != int(win, 16):
-        raise RuntimeError("Unexpected input focus.")
+        raise StartupError("Unexpected input focus.")
     public_call(["xdotool", "key", "ctrl+a"])
     public_call(["xdotool", "type", "--clearmodifiers", "--file", "-"], input=data)
 
@@ -132,9 +140,12 @@ def login(profile):
     profiles = data.get("profiles", [])
     if len(profiles) != 1 or profiles[0].get("data", {}).get("type") != "password":
         raise ValueError("Auto mode requires one password profile.")
+    stage("Waiting for the client window.")
     main = wait_for(lambda: window("Ideco Client - v24.0.1147.0", 360, 380), 20, "Unsupported client window.")
     click(main, 180, 149)
+    stage("Waiting for the password dialog.")
     password = wait_for(lambda: window("Enter credentials", 250, 186), 15, "Password dialog missing.")
+    stage("Password dialog verified.")
     enter(password, Path(os.environ["IDECO_PASSWORD_FILE"]).read_bytes().removesuffix(b"\n"), 125, 126)
     click(password, 65, 160)
 
@@ -143,14 +154,18 @@ def login(profile):
         if state in ("Waiting2FA", "Connected"):
             return state
         if state not in (None, "Disconnected", "Connecting", "Authorizing", "Authorization"):
-            raise RuntimeError("Unexpected gateway challenge.")
+            raise StartupError("Unexpected gateway challenge.")
+    stage("Waiting for the gateway after password submission.")
     if wait_for(auth_state, 45, "Authentication timed out.") == "Waiting2FA":
+        stage("Gateway requested a second factor.")
         form = wait_for(lambda: window("Form", 348, 146), 15, "Unsupported second-factor form.")
         # Validate the expected text entry before transmitting the code.
         if status() != "Waiting2FA":
-            raise RuntimeError("Second-factor request ended.")
+            raise StartupError("Second-factor request ended.")
+        stage("Second-factor form verified.")
         enter(form, totp(os.environ["IDECO_TOTP_FILE"]), 150, 56)
         click(form, 174, 89)
+        stage("Waiting for the gateway to confirm the session.")
         wait_for(lambda: status() == "Connected", 45, "Gateway did not confirm the session.")
 
 
@@ -164,6 +179,7 @@ def main():
     if args.mode == "auto" and "DISPLAY" not in os.environ:
         os.execvp("xvfb-run", ["xvfb-run", "-a", "-s", "-screen 0 1000x700x24 -nolisten tcp",
                               sys.executable, __file__, "auto"])
+    stage("Checking and extracting the installer.")
     install()
     ca = os.getenv("IDECO_CA_FILE")
     if ca:
@@ -179,18 +195,21 @@ def main():
     with subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as service:
         gui = None
         try:
+            stage("Waiting for the service to answer.")
             wait_for(status, 25, "IdecoService failed to start.")
             profile = os.getenv("IDECO_PROFILE")
             if args.mode == "auto" and not profile:
                 raise ValueError("Set IDECO_PROFILE.")
             if profile:
+                stage("Applying the client profile.")
                 client("--set-json-config", profile)
             if args.mode == "auto":
+                stage("Starting the client UI.")
                 gui = subprocess.Popen(["ideco-client", "--show"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 login(profile)
                 print("IDECO connected.", flush=True)
             if service.wait():
-                raise RuntimeError("IdecoService exited.")
+                raise StartupError("IdecoService exited.")
         finally:
             if gui and gui.poll() is None:
                 gui.terminate()
@@ -201,6 +220,8 @@ def main():
 if __name__ == "__main__":
     try:
         main()
+    except StartupError as error:
+        sys.exit("IDECO: " + str(error))
     except (OSError, ValueError, RuntimeError, KeyError, subprocess.SubprocessError) as error:
         # Exceptions from parsers and subprocesses can include their input.
         sys.exit("IDECO startup failed (" + type(error).__name__ + "). Check mounts, installer version and client status.")
