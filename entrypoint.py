@@ -31,8 +31,8 @@ def stage(message):
     print("IDECO: " + message, file=sys.stderr, flush=True)
 
 
-def public_call(args, **kwargs):
-    return subprocess.check_output(args, stderr=subprocess.DEVNULL, timeout=25, **kwargs)
+def public_call(args, *, timeout=25, **kwargs):
+    return subprocess.check_output(args, stderr=subprocess.DEVNULL, timeout=timeout, **kwargs)
 
 
 def install():
@@ -70,8 +70,12 @@ def install():
         target.rename(APP)
 
 
-def client(*args):
-    return public_call(["ideco-client", *args])
+def client(*args, timeout=25):
+    # Console operations must not compete with the GUI for the X display.
+    env = os.environ.copy()
+    env.pop("DISPLAY", None)
+    env.pop("XAUTHORITY", None)
+    return public_call(["ideco-client", *args], timeout=timeout, env=env)
 
 
 def wait_for(check, seconds, message):
@@ -86,7 +90,7 @@ def wait_for(check, seconds, message):
 
 def status():
     try:
-        return json.loads(client("--info"))["state"]
+        return json.loads(client("--info", timeout=3))["state"]
     except (subprocess.SubprocessError, ValueError, KeyError):
         return None
 
