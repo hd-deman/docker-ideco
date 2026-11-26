@@ -1,0 +1,4 @@
+#!/bin/sh
+set -eu
+dir=/run/ideco/client
+exec "$dir/ld.so" --argv0 IdecoClient --library-path "$dir/lib" "$dir/IdecoClient" "$@"
