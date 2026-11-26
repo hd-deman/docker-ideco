@@ -10,10 +10,12 @@ from pathlib import Path
 import re
 import resource
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 from urllib.parse import parse_qs, urlsplit
 
@@ -29,6 +31,39 @@ class StartupError(RuntimeError):
 
 def stage(message):
     print("IDECO: " + message, file=sys.stderr, flush=True)
+
+
+# Match fixed vendor diagnostics inside the process. Raw records can include
+# credentials, so never write or interpolate them into container logs.
+VENDOR_EVENTS = {
+    b"received 2fa_multifactor_success with success=false": "Second factor rejected.",
+    b"ztna check failed": "Device check failed.",
+    b"ngfw rejected authorization permanently": "Gateway rejected authorization permanently.",
+    b"user authorization is failed": "User authorization failed.",
+    b"certificate failure:": "Certificate verification failed.",
+    b"user certificate signing failed": "User certificate signing failed.",
+    b"failed to set up routes for tunnel": "Tunnel route setup failed.",
+    b"cannot enable tunnel interface": "Tunnel interface setup failed.",
+    b"can't setup ipv4 dns": "Tunnel DNS setup failed.",
+    b"netlink error": "Kernel rejected a network operation.",
+    b"error creating wireguard tunnel": "WireGuard tunnel setup failed.",
+    b"created tunnel ": "Tunnel interface created.",
+    b"failed to spawn process": "Vendor subprocess could not start.",
+    b"permission denied": "Permission denied.",
+    b"operation not permitted": "Operation not permitted.",
+    b"device or resource busy": "Device or resource busy.",
+}
+
+
+def report_vendor_events(stream):
+    seen = set()
+    with stream:
+        while chunk := stream.readline(16384):
+            record = chunk.lower()
+            for marker, message in VENDOR_EVENTS.items():
+                if marker in record and marker not in seen:
+                    seen.add(marker)
+                    stage(message)
 
 
 def public_call(args, *, timeout=25, **kwargs):
@@ -170,7 +205,15 @@ def login(profile):
         enter(form, totp(os.environ["IDECO_TOTP_FILE"]), 150, 56)
         click(form, 174, 89)
         stage("Waiting for the gateway to confirm the session.")
-        wait_for(lambda: status() == "Connected", 45, "Gateway did not confirm the session.")
+        def connected():
+            state = status()
+            if state == "Error":
+                stage("Client reported Error after second-factor submission. Login paused until restart.")
+                while True:
+                    signal.pause()
+            return state == "Connected"
+
+        wait_for(connected, 45, "Gateway did not confirm the session.")
 
 
 def main():
@@ -196,7 +239,8 @@ def main():
         path.unlink(missing_ok=True)
         path.symlink_to("/dev/null")
     cmd = [str(APP / "ld.so"), "--argv0", "IdecoService", "--library-path", str(APP / "lib"), str(APP / "IdecoService")]
-    with subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as service:
+    with subprocess.Popen(cmd + ["--debug"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as service:
+        threading.Thread(target=report_vendor_events, args=(service.stdout,), daemon=True).start()
         gui = None
         try:
             stage("Waiting for the service to answer.")
