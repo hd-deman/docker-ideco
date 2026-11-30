@@ -117,6 +117,21 @@ def install():
         target.rename(APP)
 
 
+def configure_launcher():
+    # Keep this choice visible to separate docker exec / health-check processes.
+    interpreter = ROOT / "qemu/lib64/ld-linux-x86-64.so.2"
+    interpreter.unlink(missing_ok=True)
+    result = subprocess.run(["ideco-client", "--help"], stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, timeout=15)
+    if result.returncode in (-signal.SIGSEGV, 128 + signal.SIGSEGV):
+        stage("Bundled loader crashed. Switching to direct ELF launch for QEMU.")
+        interpreter.parent.mkdir(parents=True, exist_ok=True)
+        interpreter.symlink_to(APP / "ld.so")
+        public_call(["ideco-client", "--help"], timeout=15)
+    elif result.returncode:
+        raise StartupError(f"Vendor CLI startup check exited with status {result.returncode}.")
+
+
 def client(*args, timeout=25):
     # Console operations must not compete with the GUI for the X display.
     env = os.environ.copy()
@@ -280,6 +295,7 @@ def main():
                               sys.executable, __file__, "auto"])
     stage("Checking and extracting the installer.")
     install()
+    configure_launcher()
     ca = os.getenv("IDECO_CA_FILE")
     if ca:
         shutil.copyfile(ca, "/usr/local/share/ca-certificates/ideco.crt")
@@ -290,14 +306,19 @@ def main():
         path = Path("/tmp") / f"{name}-{os.getuid()}.diag"
         path.unlink(missing_ok=True)
         path.symlink_to("/dev/null")
-    cmd = [str(APP / "ld.so"), "--argv0", "IdecoService", "--library-path", str(APP / "lib"), str(APP / "IdecoService")]
-    with subprocess.Popen(cmd + ["--debug"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as service:
+    with subprocess.Popen(["ideco-service", "--debug"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as service:
         rejected = threading.Event()
         threading.Thread(target=report_vendor_events, args=(service.stdout, rejected), daemon=True).start()
         gui = None
         try:
             stage("Waiting for the service to answer.")
-            wait_for(status, 25, "IdecoService failed to start.")
+            def ready():
+                code = service.poll()
+                if code is not None:
+                    raise StartupError(f"IdecoService exited before readiness (status {code}).")
+                return status()
+
+            wait_for(ready, 25, "IdecoService is running but --info did not return a state.")
             profile = os.getenv("IDECO_PROFILE")
             if args.mode == "auto" and not profile:
                 raise ValueError("Set IDECO_PROFILE.")

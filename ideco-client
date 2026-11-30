@@ -1,4 +1,13 @@
 #!/bin/sh
 set -eu
 dir=/run/ideco/client
-exec "$dir/ld.so" --argv0 IdecoClient --library-path "$dir/lib" "$dir/IdecoClient" "$@"
+case "${0##*/}" in
+    ideco-service) app=IdecoService ;;
+    *) app=IdecoClient ;;
+esac
+if [ -L /run/ideco/qemu/lib64/ld-linux-x86-64.so.2 ]; then
+    export QEMU_LD_PREFIX=/run/ideco/qemu
+    export LD_LIBRARY_PATH="$dir/lib"
+    exec "$dir/$app" "$@"
+fi
+exec "$dir/ld.so" --argv0 "$app" --library-path "$dir/lib" "$dir/$app" "$@"
