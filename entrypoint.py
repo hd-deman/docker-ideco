@@ -55,11 +55,23 @@ VENDOR_EVENTS = {
 }
 
 
-def report_vendor_events(stream):
+AUTH_FAILURES = (
+    b"received 2fa_multifactor_success with success=false",
+    b"ztna check failed",
+    b"ngfw rejected authorization permanently",
+    b"user authorization is failed",
+    b"certificate failure:",
+    b"user certificate signing failed",
+)
+
+
+def report_vendor_events(stream, rejected):
     seen = set()
     with stream:
         while chunk := stream.readline(16384):
             record = chunk.lower()
+            if any(marker in record for marker in AUTH_FAILURES):
+                rejected.set()
             for marker, message in VENDOR_EVENTS.items():
                 if marker in record and marker not in seen:
                     seen.add(marker)
@@ -173,7 +185,13 @@ def enter(win, data, x, y):
     public_call(["xdotool", "type", "--clearmodifiers", "--file", "-"], input=data)
 
 
-def login(profile):
+def hold_login(message):
+    stage(message + " Automatic login paused until operator restart.")
+    while True:
+        signal.pause()
+
+
+def login(profile, rejected):
     # The tested English dialogs have fixed geometry in this version.
     data = json.loads(Path(profile).read_text())
     profiles = data.get("profiles", [])
@@ -185,6 +203,8 @@ def login(profile):
     stage("Waiting for the password dialog.")
     password = wait_for(lambda: window("Enter credentials", 250, 186), 15, "Password dialog missing.")
     stage("Password dialog verified.")
+    if rejected.is_set():
+        hold_login("Authorization rejected.")
     enter(password, Path(os.environ["IDECO_PASSWORD_FILE"]).read_bytes().removesuffix(b"\n"), 125, 126)
     click(password, 65, 160)
 
@@ -202,18 +222,50 @@ def login(profile):
         if status() != "Waiting2FA":
             raise StartupError("Second-factor request ended.")
         stage("Second-factor form verified.")
+        if rejected.is_set():
+            hold_login("Authorization rejected.")
         enter(form, totp(os.environ["IDECO_TOTP_FILE"]), 150, 56)
         click(form, 174, 89)
         stage("Waiting for the gateway to confirm the session.")
         def connected():
             state = status()
             if state == "Error":
-                stage("Client reported Error after second-factor submission. Login paused until restart.")
-                while True:
-                    signal.pause()
+                hold_login("Client reported Error after second-factor submission.")
             return state == "Connected"
 
         wait_for(connected, 45, "Gateway did not confirm the session.")
+
+
+def monitor_session(service, profile, rejected):
+    # Allow the vendor to reconnect itself. Only an idle, disconnected client
+    # can start a fresh login; intermediate and unrecognized states cannot.
+    disconnected_since = None
+    last_attempt = None
+    while service.poll() is None:
+        if rejected.wait(5):
+            hold_login("Gateway or client reported an authorization failure.")
+        state = status()
+        now = time.monotonic()
+        if state == "Error":
+            hold_login("Established session ended in Error; cause requires review.")
+        if state != "Disconnected":
+            disconnected_since = None
+            continue
+        if disconnected_since is None:
+            disconnected_since = now
+            stage("Session disconnected. Waiting for the vendor to reconnect.")
+        if now - disconnected_since < 60:
+            continue
+        if last_attempt is not None and now - last_attempt < 600:
+            hold_login("Recovered session disconnected again within ten minutes.")
+        stage("Session remains disconnected. Starting one fresh login.")
+        last_attempt = now
+        try:
+            login(profile, rejected)
+        except (StartupError, OSError, ValueError, KeyError, subprocess.SubprocessError):
+            hold_login("Recovery login did not complete.")
+        disconnected_since = None
+        stage("Recovery login connected.")
 
 
 def main():
@@ -240,7 +292,8 @@ def main():
         path.symlink_to("/dev/null")
     cmd = [str(APP / "ld.so"), "--argv0", "IdecoService", "--library-path", str(APP / "lib"), str(APP / "IdecoService")]
     with subprocess.Popen(cmd + ["--debug"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as service:
-        threading.Thread(target=report_vendor_events, args=(service.stdout,), daemon=True).start()
+        rejected = threading.Event()
+        threading.Thread(target=report_vendor_events, args=(service.stdout, rejected), daemon=True).start()
         gui = None
         try:
             stage("Waiting for the service to answer.")
@@ -254,8 +307,14 @@ def main():
             if args.mode == "auto":
                 stage("Starting the client UI.")
                 gui = subprocess.Popen(["ideco-client", "--show"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                login(profile)
+                try:
+                    login(profile, rejected)
+                except StartupError:
+                    if rejected.is_set():
+                        hold_login("Authorization rejected during startup.")
+                    raise
                 print("IDECO connected.", flush=True)
+                monitor_session(service, profile, rejected)
             if service.wait():
                 raise StartupError("IdecoService exited.")
         finally:
